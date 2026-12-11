@@ -15,13 +15,36 @@ input.json:
 
 inventory.json: [{"size": "315/80 R22.5", "condition": "used", "qty": 2}]
 
+Нове: для б/в 385/65 R22.5 без market_price_unit ціна береться з TREAD_TABLE за tread_mm.
+Якщо tread_mm невідомий, у виводі є roi_scenarios (7 мм / 10 мм) і стеля закупівлі для ROI 30%.
+
 Вивід: JSON {"results": [...]}, перевірений через json.loads.
 """
 import json
 import re
 import sys
 
-DEFAULTS = {"min_roi_threshold": 10.0, "selling_cost_pct": 5.0, "currency": "UAH"}
+DEFAULTS = {"min_roi_threshold": 10.0, "selling_cost_pct": 5.0, "currency": "UAH",
+            "priority_roi": 30.0}
+
+# Ціна продажу б/в за залишком протектора, грн/шт (ринок України, грудень 2026, оновлювати щомісяця).
+# (мінімальний протектор у мм, консервативна ціна продажу)
+TREAD_TABLE = {
+    "385/65 R22.5": [(12.0, 8400), (9.0, 7600), (7.0, 5500), (0.0, 3000)],
+}
+# Сценарії, коли протектор невідомий: песимістичний і реалістичний.
+SCENARIOS_MM = (7.0, 10.0)
+
+
+def table_price(size, tread_mm):
+    """Ринкова ціна б/в з таблиці протектора або None, якщо розміру немає в таблиці."""
+    rows = TREAD_TABLE.get(norm_size(size))
+    if not rows or tread_mm is None:
+        return None
+    for min_mm, price in rows:
+        if tread_mm >= min_mm:
+            return price
+    return None
 
 
 def norm_size(s):
@@ -43,6 +66,12 @@ def pct(a, b):
     return round(a / b * 100, 2) if b else None
 
 
+def max_buy_unit(sell_price, delivery_unit, params, roi):
+    """Стеля закупівлі за 1 шт, щоб ROI був не нижче roi."""
+    k = 1 - params["selling_cost_pct"] / 100
+    return round(sell_price * k / (1 + roi / 100) - delivery_unit, 0)
+
+
 def calc_listing(item, params, inventory):
     qty = item.get("qty")
     flags = []
@@ -54,6 +83,13 @@ def calc_listing(item, params, inventory):
     delivery = item.get("delivery_estimated") or 0
     other = item.get("other_costs") or 0
     market = item.get("market_price_unit")
+    used = str(item.get("condition", "used")).lower() in ("used", "б/в", "б/у", "")
+    tread = item.get("tread_mm")
+    market_source = "input" if market is not None else None
+    if market is None and used:
+        market = table_price(item.get("size"), tread)
+        if market is not None:
+            market_source = "tread_table"
 
     out = {"listing_id": item.get("listing_id"), "risk_flags": flags,
            "quantity": qty, "finance": None, "inventory_warning": None}
@@ -62,6 +98,20 @@ def calc_listing(item, params, inventory):
     if stock:
         parts = ", ".join(f"{i['qty']} {i.get('condition', '')}".strip() for i in stock)
         out["inventory_warning"] = f"На складі {item.get('size')}: {parts}"
+
+    # Протектор невідомий: ROI за двома сценаріями (7 мм і 10 мм) і стеля закупівлі.
+    if market is None and used and buy is not None and TREAD_TABLE.get(norm_size(item.get("size"))):
+        d_unit = (item.get("delivery_estimated") or 0) / qty
+        sc = {}
+        for mm in SCENARIOS_MM:
+            p = table_price(item.get("size"), mm)
+            rev = p * qty
+            fc = buy + delivery + other
+            net = rev * (1 - params["selling_cost_pct"] / 100) - fc
+            sc[f"{int(mm)}mm"] = {"sell_price_unit": p, "roi_pct": pct(net, fc),
+                                   "max_buy_unit_roi30": max_buy_unit(p, d_unit, params, params["priority_roi"])}
+        out["roi_scenarios"] = sc
+        out["risk_flags"].append("tread_unknown_scenarios")
 
     # Для розрахунку потрібні закупівля, доставка та ринкова ціна.
     if buy is None or item.get("delivery_estimated") is None or market is None:
@@ -86,6 +136,8 @@ def calc_listing(item, params, inventory):
         "margin_pct": pct(net, revenue),
         "roi_pct": roi,
         "meets_threshold": roi is not None and roi >= params["min_roi_threshold"],
+        "market_source": market_source,
+        "max_buy_unit_roi30": max_buy_unit(market, delivery / qty, params, params["priority_roi"]),
         "min_market_price_unit": round(
             full_cost * (1 + params["min_roi_threshold"] / 100)
             / (1 - params["selling_cost_pct"] / 100) / qty, 2),
